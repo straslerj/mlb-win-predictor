@@ -2,6 +2,7 @@ import boto3
 import json
 import os
 import psycopg2
+import requests
 import smtplib, ssl
 import statsapi
 import structlog
@@ -11,6 +12,8 @@ import time
 from datetime import datetime, timedelta
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
+
+import mlb_state
 
 """
 This script will run daily at 5:00 AM.
@@ -38,6 +41,9 @@ TABLE_NAME = os.getenv("MLB_DB_TABLE_NAME")
 LOGS_ACCESS_KEY_ID = os.getenv("LOGS_ACCESS_KEY_ID")
 LOGS_SECRET_ACCESS_KEY = os.getenv("LOGS_SECRET_ACCESS_KEY")
 LOGS_ENDPOINT_URL = os.getenv("LOGS_ENDPOINT_URL")
+MODEL_ACCESS_KEY_ID = os.getenv("MODEL_ACCESS_KEY_ID")
+MODEL_SECRET_ACCESS_KEY = os.getenv("MODEL_SECRET_ACCESS_KEY")
+MODEL_BUCKET = os.getenv("MODEL_BUCKET")
 
 current_time = str(datetime.now()).replace(" ", "_")[:19].replace(":", "-")
 updated = []
@@ -539,6 +545,78 @@ def update_games():
     )
 
 
+def update_model_state():
+    """
+    Advances the model's rating state (Elo, player hitting totals, recent lineups) with every
+    finished game it has not seen yet, then uploads the new state next to the model.
+
+    The model + state live in one JSON object in MODEL_BUCKET. Keys are prefixed "0-" so the
+    legacy front end (which loads the max key) never picks them up.
+    """
+    if not (MODEL_ACCESS_KEY_ID and MODEL_SECRET_ACCESS_KEY and MODEL_BUCKET):
+        print("MODEL_* credentials not set; skipping model state update.")
+        return
+
+    model_s3 = boto3.resource(
+        service_name="s3",
+        aws_access_key_id=MODEL_ACCESS_KEY_ID,
+        aws_secret_access_key=MODEL_SECRET_ACCESS_KEY,
+        endpoint_url=LOGS_ENDPOINT_URL,
+    )
+    bucket = model_s3.Bucket(MODEL_BUCKET)
+    keys = [o.key for o in bucket.objects.all() if o.key.endswith(".json")]
+    if not keys:
+        print("No model JSON found in bucket; skipping model state update.")
+        return
+    latest = max(keys)
+    model, state = mlb_state.loads(bucket.Object(latest).get()["Body"].read().decode())
+
+    cursor = aws_psql_conn.cursor()
+    cursor.execute(
+        f"SELECT game_id, home_team_id, winning_team FROM {TABLE_NAME} WHERE winning_team IS NOT NULL"
+    )
+    todo = {gid: (home, win) for gid, home, win in cursor.fetchall() if gid not in state.processed}
+    cursor.close()
+    if not todo:
+        print("Model state already up to date.")
+        return
+
+    # game dates (needed for ordering and for the season boundary)
+    session, dates = requests.Session(), {}
+    ids = sorted(todo)
+    for i in range(0, len(ids), 40):
+        chunk = ",".join(str(g) for g in ids[i : i + 40])
+        j = session.get(
+            f"{mlb_state.API}/schedule",
+            params={"sportId": 1, "gamePks": chunk},
+            timeout=60,
+        ).json()
+        for day in j.get("dates", []):
+            for g in day["games"]:
+                dates[g["gamePk"]] = g["officialDate"]
+
+    applied = 0
+    for gid in sorted((g for g in ids if g in dates), key=lambda g: (dates[g], g)):
+        home, win = todo[gid]
+        # away team id comes from the boxscore-independent games row
+        cursor = aws_psql_conn.cursor()
+        cursor.execute(f"SELECT away_team_id FROM {TABLE_NAME} WHERE game_id = %s", (gid,))
+        away = cursor.fetchone()[0]
+        cursor.close()
+        try:
+            box = mlb_state.fetch_box(session, gid)
+        except Exception as e:
+            print(f"Could not fetch boxscore for {gid}: {e}")
+            box = None
+        state.apply_result(gid, home, away, int(dates[gid][:4]), win == home, box)
+        applied += 1
+
+    model.meta["state_updated"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    new_key = f"0-{current_time}-model.json"
+    bucket.put_object(Key=new_key, Body=mlb_state.dumps(model, state).encode())
+    print(f"Applied {applied} finished games to model state; uploaded {new_key}.")
+
+
 def prepare_games():
     start_time = time.time()
 
@@ -557,7 +635,7 @@ def prepare_games():
 
     cursor = aws_psql_conn.cursor()
 
-    sql = f"INSERT INTO {TABLE_NAME} (game_id, home_team_id, home_team_name, away_team_id, away_team_name, home_pitcher, home_pitcher_id, home_pitcher_era, home_pitcher_win_percentage, home_pitcher_wins, home_pitcher_losses, home_pitcher_innings_pitched, away_pitcher, away_pitcher_id, away_pitcher_era, away_pitcher_win_percentage, away_pitcher_wins, away_pitcher_losses, away_pitcher_innings_pitched, home_pitcher_k_nine, home_pitcher_bb_nine, home_pitcher_k_bb_diff, home_pitcher_whip, home_pitcher_babip, away_pitcher_k_nine, away_pitcher_bb_nine, away_pitcher_k_bb_diff, away_pitcher_whip, away_pitcher_babip) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+    sql = f"INSERT INTO {TABLE_NAME} (game_id, home_team_id, home_team_name, away_team_id, away_team_name, home_pitcher, home_pitcher_id, home_pitcher_era, home_pitcher_win_percentage, home_pitcher_wins, home_pitcher_losses, home_pitcher_innings_pitched, away_pitcher, away_pitcher_id, away_pitcher_era, away_pitcher_win_percentage, away_pitcher_wins, away_pitcher_losses, away_pitcher_innings_pitched, home_pitcher_k_nine, home_pitcher_bb_nine, home_pitcher_k_bb_diff, home_pitcher_whip, home_pitcher_babip, away_pitcher_k_nine, away_pitcher_bb_nine, away_pitcher_k_bb_diff, away_pitcher_whip, away_pitcher_babip, game_date, game_type) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
     for i, game in enumerate(sched):
         print(f"Preparing: {i + 1} of {len(sched)}...")
         home_probable_pitcher = game["home_probable_pitcher"]
@@ -601,6 +679,8 @@ def prepare_games():
             get_K_BB_diff(away_probable_pitcher),
             get_WHIP(away_probable_pitcher),
             get_BABIP(away_probable_pitcher),
+            game["game_date"],
+            game["game_type"],
         )
 
         try:
@@ -657,6 +737,14 @@ def main():
     except Exception as e:
         print(f"Error occurred updating games: {e}")
         send_error_email("update_games()", e)
+        error_occurred = True
+    try:
+        print("Trying to update model state...")
+        update_model_state()
+    except Exception as e:
+        print(f"Error occurred updating model state: {e}")
+        aws_psql_conn.rollback()
+        send_error_email("update_model_state()", e)
         error_occurred = True
     try:
         print("Trying to prepare games...")

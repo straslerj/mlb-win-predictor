@@ -2,3 +2,9 @@ modeling/dataset_current.parquet
 modeling/model_objects/current_models.pkl
 src/config.env
 resources/.$updated-arch-diagram.png.dtmp
+
+modeling/export.env
+modeling/cache/
+__pycache__/
+modeling/model_objects/model_v2.json
+modeling/model_objects/improved_model.pkl
